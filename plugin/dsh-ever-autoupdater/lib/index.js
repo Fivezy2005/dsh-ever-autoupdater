@@ -32,6 +32,20 @@ const SELF = 'dsh-ever-autoupdater'
 const MARKET = 'dshmarket'
 /** `setTimeout` cannot wait longer than this (≈ 24.8 days). */
 const MAX_TIMEOUT_MS = 2_147_483_647
+/** A full commit id, the form a git dependency can be pinned back to. */
+const SHA = /^[0-9a-f]{40}$/i
+/** How long to wait before looking again when running agents blocked an automatic update. */
+export const AGENT_RETRY_MS = 10 * 60_000
+/**
+ * Failures that say nothing about the target version — the package is in use, the network or
+ * the disk got in the way, or the release is still too young. Remembering them would keep a
+ * good release from ever being tried again.
+ */
+const TRANSIENT_FAILURE = /bundle-in-use|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EPERM|EBUSY|EACCES|ENOSPC|ERR_SOCKET|ERR_PNPM_(?:META_)?FETCH|ERR_PNPM_MINIMUM_RELEASE_AGE|socket hang up|fetch failed|network (?:error|is unreachable)|timed out|TimeoutError/i
+
+export function isTransientFailure(error) {
+  return TRANSIENT_FAILURE.test(String(error ?? ''))
+}
 
 export const DEFAULTS = {
   /** Master switch. */
@@ -124,7 +138,14 @@ export function armScheduler(state, log, { startup = false } = {}) {
   const scheduler = createScheduler({
     cfg: startup ? cfg : { ...cfg, checkOnStart: false },
     trigger: (reason) => {
-      void run(state, effectiveConfig(state), log, reason).catch((error) => log.error(`check failed: ${describe(error)}`))
+      void run(state, effectiveConfig(state), log, reason)
+        .then((report) => {
+          // `null` means another run was in the way: what was pending stays pending.
+          if (report !== null) state.retryPending = report.waitingForAgents === true
+          // `state.scheduler`, not `scheduler`: saving the settings may have replaced it meanwhile.
+          if (state.retryPending) state.scheduler?.retryLater()
+        })
+        .catch((error) => log.error(`check failed: ${describe(error)}`))
     },
     onArm: (at) => {
       state.nextAt = at.toISOString()
@@ -133,6 +154,7 @@ export function armScheduler(state, log, { startup = false } = {}) {
   })
   state.scheduler = scheduler
   scheduler.start()
+  if (state.retryPending) scheduler.retryLater()
   return cfg
 }
 
@@ -251,6 +273,7 @@ export function createScheduler({
   let stopped = false
   let startup
   let handle
+  let retry
 
   function waitUntil(target, fire) {
     const remaining = target - now().getTime()
@@ -283,10 +306,20 @@ export function createScheduler({
       }
       arm()
     },
+    /** One extra look after `delay`, in every mode; asking again restarts the wait. */
+    retryLater(delay = AGENT_RETRY_MS) {
+      if (stopped) return
+      if (retry !== undefined) timers.clear(retry)
+      retry = timers.set(() => {
+        retry = undefined
+        if (!stopped) trigger('retry')
+      }, delay)
+    },
     stop() {
       stopped = true
       if (startup !== undefined) timers.clear(startup)
       if (handle !== undefined) timers.clear(handle)
+      if (retry !== undefined) timers.clear(retry)
     },
   }
 }
@@ -346,7 +379,7 @@ export async function run(state, cfg, log, reason, deps = {}) {
       name: entry.name,
       kind: entry.kind,
       from: entry.current ?? null,
-      to: entry.version ?? entry.latest ?? null,
+      to: targetVersion(entry),
       target: entry.target,
       ...(entry.note === undefined ? {} : { note: entry.note }),
     }))
@@ -355,7 +388,7 @@ export async function run(state, cfg, log, reason, deps = {}) {
       writeReport(state, report)
       return report
     }
-    log.info(`${plan.length} update(s) available: ${plan.map((entry) => `${entry.name} → ${entry.version ?? entry.target}`).join(', ')}`)
+    log.info(`${plan.length} update(s) available: ${plan.map((entry) => `${entry.name} → ${targetVersion(entry) ?? entry.target}`).join(', ')}`)
 
     // A manual request (deps.manual) is the user's own command: it ignores autoApply and the
     // per-run limit, may be narrowed to `names`, and passes the running-agent guard only with `confirmed`.
@@ -365,7 +398,8 @@ export async function run(state, cfg, log, reason, deps = {}) {
     if (manual?.apply !== true) {
       if (busy.length > 0) {
         report.deferred = plan.map((entry) => ({ name: entry.name, reason: `agents running: ${busy.join(', ')}` }))
-        log.warn(`not applying: ${busy.length} agent(s) are running (${busy.join(', ')}) — will retry later`)
+        if (manual === undefined && cfg.autoApply !== false) report.waitingForAgents = true
+        log.warn(`not applying: ${busy.length} agent(s) are running (${busy.join(', ')})${report.waitingForAgents ? ` — looking again in ${AGENT_RETRY_MS / 60_000} minutes` : ''}`)
         writeReport(state, report)
         return report
       }
@@ -381,7 +415,7 @@ export async function run(state, cfg, log, reason, deps = {}) {
       if (Array.isArray(manual.names)) chosen = plan.filter((entry) => manual.names.includes(entry.name))
       if (busy.length > 0 && manual.confirmed !== true) {
         report.needsConfirmation = true
-        report.updates = chosen.map((entry) => ({ name: entry.name, kind: entry.kind, from: entry.current ?? null, to: entry.version ?? entry.latest ?? null, target: entry.target }))
+        report.updates = chosen.map((entry) => ({ name: entry.name, kind: entry.kind, from: entry.current ?? null, to: targetVersion(entry), target: entry.target }))
         log.info(`manual update needs confirmation: ${busy.length} agent(s) are running`)
         return report
       }
@@ -393,25 +427,31 @@ export async function run(state, cfg, log, reason, deps = {}) {
     }
     const failedStore = readFailed(state)
     for (const entry of chosen.slice(0, limit)) {
-      const outcome = await (deps.applyUpdate ?? applyUpdate)(state, entry, log)
+      let outcome
+      try {
+        outcome = await (deps.applyUpdate ?? applyUpdate)(state, entry, log)
+      } catch (error) {
+        // A bug on one package must not stop the others or lose the report.
+        outcome = { ok: false, error: `unexpected error: ${describe(error)}` }
+      }
       if (outcome.ok) {
+        const versions = appliedVersions(state, entry)
         report.applied.push({
           name: entry.name,
-          from: entry.current ?? null,
-          to: entry.version ?? entry.target,
+          ...versions,
           target: entry.target,
           action: outcome.action,
           restartRequired: outcome.restartRequired === true,
         })
         delete failedStore[entry.name]
-        log.info(`updated ${entry.name} → ${entry.version ?? entry.target} (${outcome.action})`)
+        log.info(`updated ${entry.name} → ${versions.to} (${outcome.action})`)
       } else {
-        report.failed.push({ name: entry.name, from: entry.current ?? null, to: entry.version ?? entry.target, target: entry.target, error: outcome.error })
+        report.failed.push({ name: entry.name, from: entry.current ?? null, to: targetVersion(entry) ?? entry.target, target: entry.target, error: outcome.error })
         if (outcome.rollback !== undefined) {
           report.rolledBack.push({ name: entry.name, ...outcome.rollback })
         }
-        if (outcome.blameTarget === true) {
-          failedStore[entry.name] = { target: entry.version ?? entry.latest ?? entry.target, at: new Date().toISOString(), error: outcome.error, host: report.host?.version ?? null }
+        if (outcome.blameTarget === true && !isTransientFailure(outcome.error)) {
+          failedStore[entry.name] = { target: targetVersion(entry) ?? entry.target, at: new Date().toISOString(), error: outcome.error, host: report.host?.version ?? null }
         }
         log.warn(`could not update ${entry.name}: ${outcome.error}`)
       }
@@ -422,6 +462,22 @@ export async function run(state, cfg, log, reason, deps = {}) {
   } finally {
     state.running = false
   }
+}
+
+/** What an entry updates to. A git row's `version` is what is installed, so its target is `latest`. */
+function targetVersion(entry) {
+  return entry.kind === 'npm' ? entry.version ?? entry.latest ?? null : entry.latest ?? entry.version ?? null
+}
+
+/**
+ * `from` → `to` of an update that went through. For git sources only the disk knows which
+ * version arrived; when the number did not move, the commits tell the two apart.
+ */
+function appliedVersions(state, entry) {
+  if (entry.kind === 'npm') return { from: entry.current ?? null, to: entry.version ?? entry.target }
+  const now = installedVersion(state.profileDir, entry.name)
+  if (now !== null && typeof entry.version === 'string' && now !== entry.version) return { from: entry.version, to: now }
+  return { from: entry.current ?? null, to: entry.latest ?? now ?? entry.target }
 }
 
 // ------------------------------------------------------------------ detection
@@ -548,7 +604,7 @@ export async function buildPlan(detected, state, cfg, deps = {}) {
       rejected(row, `${entry.version} is a prerelease — prereleases are not installed automatically`)
       continue
     }
-    const wanted = entry.version ?? entry.latest
+    const wanted = targetVersion(entry)
     if (userSkipped[row.name] !== undefined && userSkipped[row.name] === wanted) {
       rejected(row, `you skipped ${wanted} — a newer version will be offered again`, { userSkipped: true })
       continue
@@ -557,7 +613,8 @@ export async function buildPlan(detected, state, cfg, deps = {}) {
     // A manual "update now" is the user's own command: try the version that failed before once more.
     // Automatic runs keep skipping it, so a broken release cannot loop every check.
     const retryFailed = deps.manual?.apply === true
-    if (!retryFailed && failedBefore !== undefined && alreadyFailed(entry, failedBefore, host.version)) {
+    // Records written before transient failures were told apart must not keep suppressing.
+    if (!retryFailed && failedBefore !== undefined && !isTransientFailure(failedBefore.error) && alreadyFailed(entry, failedBefore, host.version)) {
       rejected(row, `failed before (${failedBefore.target}) and nothing newer has been published — not retried`)
       continue
     }

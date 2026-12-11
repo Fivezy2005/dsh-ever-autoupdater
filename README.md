@@ -144,6 +144,7 @@ node tools/dsh-autoupdate.mjs --profile desktop
 
 - **不自我更新**：`skipPackages` 含 `dsh-ever-autoupdater`。
 - **有 agent 在跑就不动**：检测 `ctx.get('agents')` → `status === 'running'`（与市场 `runningAgentIds` 同一套判定）。
+- **挡下后会重试**：有会话在跑导致自动更新推迟时，10 分钟后再看一次。网络、占用这类临时故障不计入失败记忆。
 - **版本写死**：npm 包安装的是市场报告的那个精确版本，不是 `latest` 漂移值。
 - **只跑自己知道来源的包**：检测源是市场自己的 `checkUpdates()`，不是任意 registry 扫描。
 - **更新目标为最新版**：市场报告哪个版本就装哪个，不因插件声明"需要更新的 DSH"而回退旧版或跳过。宿主拒绝安装时，真实错误写进报告、包被还原，该版本记入失败记忆，下一轮不再撞同一版本。

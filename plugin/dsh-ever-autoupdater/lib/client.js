@@ -500,6 +500,9 @@ window.__ModuleLoader__.load({
 				return section(t('status'), rows.map(([key, value, cls, hint]) => row(key, hint, el('span', 'dau-value' + (cls ? ' ' + cls : ''), value))));
 			}
 
+			/** A commit id is shown the usual short way; anything else as it is. */
+			const short = (v) => (/^[0-9a-f]{40}$/i.test(v || '') ? v.slice(0, 7) : v || '?');
+
 			function pendingSection(d) {
 				const rows = [];
 				if (d.pending.length === 0) {
@@ -507,7 +510,7 @@ window.__ModuleLoader__.load({
 				} else {
 					for (const item of d.pending) {
 						const version = item.to || item.target;
-						rows.push(row(item.name, [(item.from || '?') + ' → ' + (item.to || '?'), item.note ? t('note') + '：' + item.note : ''], [
+						rows.push(row(item.name, [short(item.from) + ' → ' + short(item.to), item.note ? t('note') + '：' + item.note : ''], [
 							button(t('update'), () => { void runUpdate([item.name]); }, 'dau-btn-primary'),
 							button(t('skip'), async () => {
 								const result = await act({ action: 'skip', name: item.name, version }, FETCH_TIMEOUT_MS);
@@ -613,7 +616,7 @@ window.__ModuleLoader__.load({
 				if (!run) {
 					rows.push(row(t('never')));
 				} else {
-					const arrow = (i) => i.name + ' ' + (i.from || '?') + ' → ' + (i.to || '?');
+					const arrow = (i) => i.name + ' ' + short(i.from) + ' → ' + short(i.to);
 					const groups = [
 						[t('applied'), run.applied || [], (i) => arrow(i) + (i.restartRequired ? '（' + t('restart') + '）' : ''), 'dau-good'],
 						[t('failed'), run.failed || [], (i) => arrow(i) + '：' + i.error, 'dau-bad'],

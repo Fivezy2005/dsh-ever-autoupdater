@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import {
   DEFAULTS, resolveConfig, nextRun, jitterMs, createScheduler, buildPlan, applyUpdate, run,
   compareVersions, classifyJump, describeProcessFailure, describeFailure, pinSpec, runningAgentIds,
-  headlessCli, installedVersion, alreadyFailed,
+  headlessCli, installedVersion, alreadyFailed, isTransientFailure, AGENT_RETRY_MS,
 } from '../plugin/dsh-ever-autoupdater/lib/index.js'
 
 const log = { info() {}, warn() {}, error() {} }
@@ -656,4 +656,119 @@ test('apply: a removal that fails after dropping the package puts it back', asyn
   assert.match(outcome.error, /remove failed: bundle-in-use/)
   assert.match(outcome.error, /put back p@1\.0\.0/)
   assert.equal(manager.table.get('p').version, '1.0.0', 'the profile is not left short of the package')
+})
+
+// ------------------------------------------------------------------ rollback, retry, memory
+
+const silent = { info() {}, warn() {}, error() {} }
+const commit = (c) => c.repeat(40)
+
+/** A manager whose installs of the new target fail; the pinned previous commit installs. */
+function failingGitManager() {
+  const bundles = [{ name: 'g', enabled: true, version: '1.0.0', removable: true }]
+  const installs = []
+  return {
+    bundles,
+    installs,
+    listBundles: async () => bundles.map((b) => ({ ...b })),
+    setBundleEnabled: async () => ({ application: 'applied' }),
+    removeBundle: async () => { bundles.length = 0; return { application: 'applied' } },
+    installBundle: async (spec) => {
+      installs.push(spec)
+      if (!spec.includes('#')) return { application: 'failed', error: { code: 'incompatible-version' } }
+      bundles.push({ name: 'g', enabled: true, version: '1.0.0', removable: true })
+      return { application: 'applied' }
+    },
+  }
+}
+
+test('rollback (git): a failed install puts the previous commit back', async () => {
+  const manager = failingGitManager()
+  const entry = { name: 'g', kind: 'github', target: 'github:o/g', originalSpec: 'github:o/g', version: '1.0.0', current: commit('a'), latest: commit('b') }
+  const outcome = await applyUpdate({ manager }, entry, silent)
+  assert.equal(outcome.ok, false)
+  assert.equal(outcome.rollback.ok, true)
+  assert.deepEqual(manager.installs, ['github:o/g', `github:o/g#${commit('a')}`])
+  assert.equal(manager.bundles.length, 1)
+})
+
+const gitRow = { name: 'g', kind: 'github', version: '1.0.0', current: commit('a'), latest: commit('b'), updateAvailable: true }
+/** One cycle over a single git row, with the market replaced by a module in a temp folder. */
+function gitCycle(extra = {}) {
+  const state = makeProfile({ g: 'github:o/g' })
+  const market = join(state.home, 'updates.mjs')
+  writeFileSync(market, `export const checkUpdates = async () => (${JSON.stringify({ g: gitRow })})`)
+  return { state: { ...state, ...extra }, cfg: resolveConfig({ marketModule: market, autoApply: true }) }
+}
+const failedFile = (state) => join(state.home, 'autoupdater', 'failed-versions.json')
+
+test('memory: a git failure is remembered by the target commit and suppresses the next run', async () => {
+  const { state, cfg } = gitCycle()
+  const applyUpdate = async () => ({ ok: false, error: 'install failed: incompatible-version', blameTarget: true })
+  const first = await run(state, cfg, silent, 'startup', { applyUpdate, compat: fakeCompat() })
+  assert.equal(first.updates[0].to, commit('b'))
+  assert.equal(JSON.parse(readFileSync(failedFile(state), 'utf8')).g.target, commit('b'))
+  const second = await run(state, cfg, silent, 'startup', { applyUpdate, compat: fakeCompat() })
+  assert.equal(second.updates.length, 0)
+  assert.match(second.skipped[0].reason, /failed before/)
+})
+
+test('memory: a temporary failure is not remembered, and an old record of one no longer suppresses', async () => {
+  const { state, cfg } = gitCycle()
+  const busy = async () => ({ ok: false, error: 'update failed: bundle-in-use', blameTarget: true })
+  await run(state, cfg, silent, 'startup', { applyUpdate: busy, compat: fakeCompat() })
+  assert.deepEqual(JSON.parse(readFileSync(failedFile(state), 'utf8')), {})
+  writeFileSync(failedFile(state), JSON.stringify({ g: { target: commit('b'), error: 'update failed: bundle-in-use', host: HOST } }))
+  const next = await run(state, cfg, silent, 'startup', { applyUpdate: busy, compat: fakeCompat() })
+  assert.equal(next.updates.length, 1)
+  assert.equal(isTransientFailure('install failed: operation-error: ERR_PNPM_META_FETCH_FAIL'), true)
+  assert.equal(isTransientFailure('update failed: incompatible-version'), false)
+})
+
+test('run: an exception on a package is reported, not thrown', async () => {
+  const { state, cfg } = gitCycle()
+  const report = await run(state, cfg, silent, 'startup', { applyUpdate: async () => { throw new Error('boom') }, compat: fakeCompat() })
+  assert.match(report.failed[0].error, /unexpected error: boom/)
+})
+
+test('run: the applied versions of a git update come from disk', async () => {
+  const { state, cfg } = gitCycle()
+  const applyUpdate = async () => {
+    mkdirSync(join(state.profileDir, 'node_modules', 'g'), { recursive: true })
+    writeFileSync(join(state.profileDir, 'node_modules', 'g', 'package.json'), JSON.stringify({ version: '1.1.0' }))
+    return { ok: true, action: 'reinstall' }
+  }
+  const report = await run(state, cfg, silent, 'startup', { applyUpdate, compat: fakeCompat() })
+  assert.equal(report.applied[0].from, '1.0.0')
+  assert.equal(report.applied[0].to, '1.1.0')
+})
+
+test('run: running agents mark an automatic run as waiting, a manual check does not', async () => {
+  const hostCtx = { get: (name) => (name === 'agents' ? { list: () => [{ id: 'a', status: 'running' }] } : undefined) }
+  const { state, cfg } = gitCycle({ hostCtx })
+  const auto = await run(state, cfg, silent, 'startup', { compat: fakeCompat() })
+  assert.equal(auto.waitingForAgents, true)
+  const manual = await run(state, cfg, silent, 'manual', { manual: {}, compat: fakeCompat() })
+  assert.equal(manual.waitingForAgents, undefined)
+})
+
+test('scheduler: a retry fires once, also in startup-only mode, and stop() cancels it', () => {
+  const pending = new Map()
+  let id = 0
+  const timers = { set: (fn, ms) => { pending.set(++id, { fn, ms }); return id }, clear: (handle) => pending.delete(handle) }
+  const reasons = []
+  const scheduler = createScheduler({ cfg: resolveConfig({ scheduleMode: 'startup-only', checkOnStart: false }), trigger: (r) => reasons.push(r), timers })
+  scheduler.start()
+  assert.equal(pending.size, 0)
+  scheduler.retryLater()
+  scheduler.retryLater()
+  assert.equal(pending.size, 1)
+  const [[key, timer]] = pending
+  assert.equal(timer.ms, AGENT_RETRY_MS)
+  pending.delete(key)
+  timer.fn()
+  assert.deepEqual(reasons, ['retry'])
+  scheduler.retryLater()
+  scheduler.stop()
+  assert.equal(pending.size, 0)
 })
