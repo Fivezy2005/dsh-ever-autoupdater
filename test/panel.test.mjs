@@ -306,9 +306,23 @@ function fakeWebServer() {
   }
 }
 
-function request(method, address, body) {
+/** The host's trust fence as far as the routes rely on it: a foreign Origin is 403, no DSH login is 401. */
+const DSH_ORIGIN = 'http://127.0.0.1:20128'
+const SIGNED_IN = { cookie: 'dsh-login=ok', origin: DSH_ORIGIN }
+function fakeConnection() {
+  return {
+    requestRejection: (req) => {
+      const origin = req.headers?.origin
+      if (origin !== undefined && origin !== DSH_ORIGIN) return 403
+      return req.headers?.cookie?.includes('dsh-login=ok') ? undefined : 401
+    },
+  }
+}
+
+function request(method, address, body, headers = SIGNED_IN) {
   const req = new EventEmitter()
   req.method = method
+  req.headers = headers
   req.socket = { remoteAddress: address }
   req.destroy = () => {}
   process.nextTick(() => {
@@ -326,9 +340,9 @@ function response() {
   return res
 }
 
-async function call(server, path, method, address, body) {
+async function call(server, path, method, address, body, headers) {
   const res = response()
-  server.routes.get(path)(request(method, address, body), res)
+  server.routes.get(path)(request(method, address, body, headers), res)
   await res.done
   return { status: res.statusCode, json: res.body === '' ? null : JSON.parse(res.body), headers: res.headers }
 }
@@ -344,7 +358,7 @@ test('routes: loopback only, method checked, JSON validated, state required', as
   state.manager = fakeManager(['a'])
   const holder = { state }
   const server = fakeWebServer()
-  const dispose = registerRoutes(server, holder, apiFor(state))
+  const dispose = registerRoutes(server, holder, apiFor(state), fakeConnection())
   assert.deepEqual([...server.routes.keys()].sort(), ['/api/dsh-ever-autoupdater/action', '/api/dsh-ever-autoupdater/overview', '/api/dsh-ever-autoupdater/settings'])
 
   const overview = '/api/dsh-ever-autoupdater/overview'
@@ -378,10 +392,39 @@ test('routes: loopback only, method checked, JSON validated, state required', as
   assert.equal(server.removed.length, 3)
 })
 
+test('routes: a page from another origin, or a caller without the DSH login, is refused before anything runs', async () => {
+  const state = makeState()
+  const server = fakeWebServer()
+  registerRoutes(server, { state }, apiFor(state), fakeConnection())
+  const settings = '/api/dsh-ever-autoupdater/settings'
+  const action = '/api/dsh-ever-autoupdater/action'
+  const overview = '/api/dsh-ever-autoupdater/overview'
+
+  // A browser tab on another site calls the local port: the Origin gives it away.
+  const cross = await call(server, settings, 'POST', '127.0.0.1', { autoApply: false }, { cookie: 'dsh-login=ok', origin: 'https://evil.example' })
+  assert.equal(cross.status, 403)
+  // Same machine, no DSH login cookie.
+  const anonymous = await call(server, action, 'POST', '127.0.0.1', { action: 'skip', name: 'a', version: '1.0.1' }, {})
+  assert.equal(anonymous.status, 401)
+  assert.equal((await call(server, overview, 'GET', '127.0.0.1', undefined, {})).status, 401)
+
+  assert.deepEqual(readSettings(state.home), {}, 'refused requests change nothing')
+  assert.deepEqual(readSkipped(state.home), {}, 'refused requests change nothing')
+  // The panel itself (same origin, signed in) still works.
+  assert.equal((await call(server, overview, 'GET', '127.0.0.1')).status, 200)
+})
+
+test('routes: no host connection service → no routes are registered', () => {
+  const state = makeState()
+  const server = fakeWebServer()
+  assert.throws(() => registerRoutes(server, { state }, apiFor(state)), /connection service/)
+  assert.equal(server.routes.size, 0)
+})
+
 test('routes: an oversized body is refused', async () => {
   const state = makeState()
   const server = fakeWebServer()
-  registerRoutes(server, { state }, apiFor(state))
+  registerRoutes(server, { state }, apiFor(state), fakeConnection())
   const res = response()
   server.routes.get('/api/dsh-ever-autoupdater/settings')(request('POST', '127.0.0.1', 'x'.repeat(70 * 1024)), res)
   await res.done
@@ -402,7 +445,8 @@ test('apply: one plugin entry needs both the loader and the web server; routes g
     effect: (fn) => effects.push(fn()),
   }
   const server = fakeWebServer()
-  const webCtx = { get: (name) => (name === 'webServer' ? server : undefined), effect: (fn) => effects.push(fn()) }
+  const connection = fakeConnection()
+  const webCtx = { get: (name) => (name === 'webServer' ? server : name === 'connection' ? connection : undefined), effect: (fn) => effects.push(fn()) }
   const ctx = { logger: () => log, inject: (names, callback) => { injected[names[0]] = callback } }
 
   apply(ctx, { checkOnStart: false, intervalHours: 0 })

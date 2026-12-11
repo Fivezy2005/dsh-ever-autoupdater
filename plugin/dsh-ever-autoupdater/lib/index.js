@@ -114,10 +114,10 @@ export function apply(ctx, config) {
         log.error(`could not start: ${describe(error)}`)
       })
   })
-  // The settings panel talks to these routes (loopback only).
-  ctx.inject(['webServer'], (c) => {
+  // The settings panel talks to these routes: the host's DSH admission plus loopback only (see api.js).
+  ctx.inject(['webServer', 'connection'], (c) => {
     try {
-      const dispose = registerRoutes(c.get('webServer'), holder, api)
+      const dispose = registerRoutes(c.get('webServer'), holder, api, c.get('connection'))
       c.effect(() => () => dispose(), 'dsh-ever-autoupdater.routes')
     } catch (error) {
       log.warn(`the settings panel routes could not be registered: ${describe(error)}`)

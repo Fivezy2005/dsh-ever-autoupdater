@@ -1,9 +1,16 @@
 /**
- * The local HTTP face of the updater, for the settings panel. Three routes, loopback only:
+ * The local HTTP face of the updater, for the settings panel. Three routes:
  *
  *   GET  /api/dsh-ever-autoupdater/overview   status, pending updates, settings, last run
  *   POST /api/dsh-ever-autoupdater/settings   save a partial settings object
  *   POST /api/dsh-ever-autoupdater/action     check | update | skip | unskip | clearFailed
+ *
+ * Every request must pass two checks before anything is read or changed:
+ *   1. the host's own admission, `connection.requestRejection(req)` — the Host/Origin fence
+ *      (blocks other web pages and DNS rebinding, which a browser sends from this machine) and
+ *      the DSH login cookie;
+ *   2. the loopback check on the socket address.
+ * Without the host's connection service no route is registered at all.
  *
  * The handlers are plain functions of (state, body, api) so tests call them without a server.
  */
@@ -128,10 +135,14 @@ function readBody(req) {
   })
 }
 
-/** Wrap a handler: loopback check, method check, state check, JSON body, error → status. */
-function route(holder, method, produce) {
+/** Wrap a handler: host admission, loopback check, method check, state check, JSON body, error → status. */
+function route(holder, admit, method, produce) {
   return async (req, res) => {
     try {
+      const rejection = admit(req)
+      if (rejection !== undefined) {
+        return send(res, rejection, { ok: false, error: rejection === 401 ? 'sign in to DSH first' : 'forbidden: not a request from DSH' })
+      }
       if (!isLoopback(req)) return send(res, 403, { ok: false, error: 'forbidden: loopback only' })
       if ((req.method ?? 'GET') !== method) return send(res, 405, { ok: false, error: 'method not allowed' })
       const state = holder.state
@@ -158,13 +169,19 @@ function route(holder, method, produce) {
   }
 }
 
-/** Register the routes on the host web server; returns a function that removes them. */
-export function registerRoutes(webServer, holder, api) {
+/**
+ * Register the routes on the host web server; returns a function that removes them.
+ * `connection` is the host's trust service. It is required: a host without it gets no routes,
+ * so the panel is absent instead of open to any web page in the browser.
+ */
+export function registerRoutes(webServer, holder, api, connection) {
   if (typeof webServer?.register !== 'function') throw new Error('the host web server is not available')
+  if (typeof connection?.requestRejection !== 'function') throw new Error('the host connection service is not available')
+  const admit = (req) => connection.requestRejection(req)
   const disposers = [
-    webServer.register({ kind: 'exact', path: `${BASE}/overview`, handler: route(holder, 'GET', async (state) => ({ status: 200, body: buildOverview(state, api) })) }),
-    webServer.register({ kind: 'exact', path: `${BASE}/settings`, handler: route(holder, 'POST', async (state, body) => saveSettingsRequest(state, body, api)) }),
-    webServer.register({ kind: 'exact', path: `${BASE}/action`, handler: route(holder, 'POST', (state, body) => handleAction(state, body, api)) }),
+    webServer.register({ kind: 'exact', path: `${BASE}/overview`, handler: route(holder, admit, 'GET', async (state) => ({ status: 200, body: buildOverview(state, api) })) }),
+    webServer.register({ kind: 'exact', path: `${BASE}/settings`, handler: route(holder, admit, 'POST', async (state, body) => saveSettingsRequest(state, body, api)) }),
+    webServer.register({ kind: 'exact', path: `${BASE}/action`, handler: route(holder, admit, 'POST', (state, body) => handleAction(state, body, api)) }),
   ]
   return () => {
     for (const dispose of disposers) {
