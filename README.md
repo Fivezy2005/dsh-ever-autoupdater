@@ -84,8 +84,9 @@ openspec instructions apply --change desktop-autoupdate-in-process --json
 #    dist/dsh-ever-autoupdater-0.1.0.zip 里是 cordis.patch.yml / package.json / lib/
 #    例：解压到 C:\Users\fivez\.dsh\plugins\dsh-ever-autoupdater
 
-# 1) 装进 desktop profile：只能走宿主的 plugin_manager 工具（install_bundle），
-#    不手改 package.json / cordis.patch.yml，不在 profile 目录里跑 pnpm。
+# 1) 装进 desktop profile：走宿主的 plugin_manager 工具（install_bundle）；
+#    宿主没有暴露该服务时，插件自己调宿主自带的 CLI（dsh plugin --profile <name> add <spec>）。
+#    不手改 package.json / cordis.patch.yml，不用系统 pnpm 在 profile 目录里跑命令。
 #    这一步会改真实 desktop profile，需要用户明确授权（tasks.md 第 5 组）。
 
 # 2) 重启 DSH Desktop，插件在启动后 45s 首次自检；先用 autoApply: false 空跑，
@@ -131,10 +132,15 @@ node tools/dsh-autoupdate.mjs --profile desktop
 - **操作**：「立即检查」只检查不安装；「全部更新」会先弹确认，有会话在跑时再弹一次确认。
 - **设置**：自动安装开关、检查方式与间隔、单轮上限、是否含预发布、永不更新的包。保存到 `<DSH_HOME>/autoupdater/settings.json`，下一轮检查起生效，覆盖 `cordis.patch.yml` 的出厂默认。
 - **历史**：本轮已更新 / 失败（带原因）/ 已回滚 / 已跳过；失败版本黑名单可清除。
+- **完成提示**：只有**自动**跑完一轮、确实装上了插件时，主界面右下角才浮出一个小通知框，3 秒自动消失——需重启才生效的说「已装好 N 个插件，请重启后生效」，宿主已热加载的说「已装好 N 个插件，已即时生效」。手动更新和别的操作一律不弹，结果留在栏目自己的历史里。通知框不挡点击，不打开设置页也看得到；打开应用不会重播旧结果，同一轮只提示一次。
+- **手动更新会重试失败过的版本**：自动运行跳过「同一版本失败过」的插件，手动点更新则按你的意思再试一次。
 
 接口只认本机（`/api/dsh-ever-autoupdater/overview｜settings｜action`），非本机访问返回 403；`registry`、`marketModule` 不在界面里开放。
 
 ## 安全约束（已实现）
+
+- **优先用宿主的更新操作**：npm 源的更新走宿主 `pluginManager.updateBundle`（它先卸旧、失败自动装回、回报是否要重启）；宿主没有该操作或目标是 git 源时才退回「停用 → 卸载 → 安装」。自己卸正在运行的插件会被宿主的 `bundle-in-use` 挡住，这条路走不通。
+
 
 - **不自我更新**：`skipPackages` 含 `dsh-ever-autoupdater`。
 - **有 agent 在跑就不动**：检测 `ctx.get('agents')` → `status === 'running'`（与市场 `runningAgentIds` 同一套判定）。
@@ -143,7 +149,8 @@ node tools/dsh-autoupdate.mjs --profile desktop
 - **更新目标为最新版**：市场报告哪个版本就装哪个，不因插件声明"需要更新的 DSH"而回退旧版或跳过。宿主拒绝安装时，真实错误写进报告、包被还原，该版本记入失败记忆，下一轮不再撞同一版本。
 - **失败版本不重试**：某版本整轮失败后记入 `<DSH_HOME>/autoupdater/failed-versions.json`，同版本或更旧的不再尝试，出现更新版本才重新进入流程。
 - **保持启用状态**：更新前停用的包，更新后仍是停用；更新失败会装回旧版并恢复原状态。
-- **不碰系统 pnpm**：真实 profile 只走宿主自带的 pnpm 11.8.0。
+- **不碰系统 pnpm**：真实 profile 只走宿主自带的 pnpm（社区 NEXT 2.0.22 为 11.8.0，官方 0.2.2-rc.3 为 11.28.5）。
+- **两条官方安装通道**：宿主注册了 `pluginManager` 服务时走它（停用 → 卸载 → 安装 → 校验 → 失败回滚）；宿主没有该服务时走宿主自带 CLI（`dsh plugin --profile <name> add <spec>`），装完读磁盘版本核对，不一致按失败处理。
 
 ## 风险提示
 

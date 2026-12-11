@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url'
 import {
   DEFAULTS, resolveConfig, nextRun, jitterMs, createScheduler, buildPlan, applyUpdate, run,
   compareVersions, classifyJump, describeProcessFailure, describeFailure, pinSpec, runningAgentIds,
+  headlessCli, installedVersion, alreadyFailed,
 } from '../plugin/dsh-ever-autoupdater/lib/index.js'
 
 const log = { info() {}, warn() {}, error() {} }
@@ -142,7 +143,76 @@ test('describeProcessFailure: stdout is used when stderr is empty (was "exit cod
   assert.equal(describeProcessFailure({ status: 1, stderr: '', stdout: 'line1\nERR_PNPM_X something broke\n' }), 'line1 ERR_PNPM_X something broke')
   assert.equal(describeProcessFailure({ status: 1, stderr: 'boom', stdout: 'ignored' }), 'boom')
   assert.equal(describeProcessFailure({ status: 7, stderr: '', stdout: '' }), 'exit code 7')
+  const noisy = [
+    'dsh: warning: Plugin a@1 is incompatible with dsh 0.2.2-rc.3: requirements {"engines.dsh":">=0.3.0"}',
+    'dsh: it stays installed but profile startup denies it until you grant an exemption',
+    'ERR_PNPM_FETCH_404  GET https://registry.npmjs.org/a: Not Found',
+    'at line one',
+    'at line two',
+    'at line three',
+  ].join('\n')
+  assert.equal(
+    describeProcessFailure({ status: 1, stderr: noisy, stdout: '' }),
+    'ERR_PNPM_FETCH_404  GET https://registry.npmjs.org/a: Not Found — at line one at line two at line three',
+  )
   assert.equal(describeFailure({ error: { code: 'operation-error', diagnostic: 'detail' } }), 'operation-error: detail')
+})
+
+test('describeProcessFailure: a real crash dump still shows what went wrong', () => {
+  // The exact shape of the rc.3 failure: the cause is above, the last lines are the dump tail.
+  const stderr = [
+    "node:internal/modules/cjs/loader:1215",
+    "  throw err;",
+    "  ^",
+    '',
+    "Error: Cannot find module 'D:\\Apps\\DeepSeek Harness\\resources\\app.asar\\lib\\plugin-cli.js'",
+    'Require stack:',
+    '- D:\\Apps\\DeepSeek Harness\\resources\\app.asar\\lib\\main.js',
+    '}',
+    ' ',
+    'Node.js v24.21.0',
+  ].join('\n')
+  const text = describeProcessFailure({ status: 1, stderr, stdout: '' })
+  assert.ok(text.startsWith('Error: Cannot find module'), text)
+  assert.ok(text.length <= 600)
+  assert.equal(describeProcessFailure({ status: 1, stderr: '}\n \nNode.js v24.21.0', stdout: '' }), 'Node.js v24.21.0')
+})
+
+test('headlessCli: the official dsh CLI wins, the older plugin-cli.js is the fallback', () => {
+  const exe = join(tmpdir(), 'fake-app', 'DeepSeek Harness.exe')
+  const asar = join(tmpdir(), 'fake-app', 'resources', 'app.asar')
+  const official = join(asar, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
+  const next = join(asar, 'lib', 'plugin-cli.js')
+
+  const onlyOfficial = headlessCli(exe, (path) => path === official)
+  assert.equal(onlyOfficial.build, 'official')
+  assert.equal(onlyOfficial.cli, official)
+  assert.deepEqual(onlyOfficial.prefix, ['--expose-internals'])
+  assert.deepEqual(onlyOfficial.args('desktop', 'add', 'a@1.0.0'), ['plugin', '--profile', 'desktop', 'add', 'a@1.0.0'])
+
+  assert.equal(headlessCli(exe, (path) => path === official || path === next).build, 'official')
+
+  const onlyNext = headlessCli(exe, (path) => path === next)
+  assert.equal(onlyNext.build, 'next')
+  assert.deepEqual(onlyNext.prefix, [])
+  assert.deepEqual(onlyNext.args('desktop', 'remove', 'a'), ['desktop', 'remove', 'a'])
+
+  assert.equal(headlessCli(exe, () => false), null)
+})
+
+test('installedVersion: reads node_modules, handles scoped names and a missing package', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dau-ver-'))
+  mkdirSync(join(dir, 'node_modules', 'plain'), { recursive: true })
+  writeFileSync(join(dir, 'node_modules', 'plain', 'package.json'), JSON.stringify({ version: '1.2.3' }))
+  mkdirSync(join(dir, 'node_modules', '@scope', 'deep'), { recursive: true })
+  writeFileSync(join(dir, 'node_modules', '@scope', 'deep', 'package.json'), JSON.stringify({ version: '4.5.6' }))
+  mkdirSync(join(dir, 'node_modules', 'broken'), { recursive: true })
+  writeFileSync(join(dir, 'node_modules', 'broken', 'package.json'), '{not json')
+
+  assert.equal(installedVersion(dir, 'plain'), '1.2.3')
+  assert.equal(installedVersion(dir, '@scope/deep'), '4.5.6')
+  assert.equal(installedVersion(dir, 'absent'), null)
+  assert.equal(installedVersion(dir, 'broken'), null)
 })
 
 test('pinSpec keeps path:/semver: and swaps the commit', () => {
@@ -260,7 +330,7 @@ test('plan: bundles the host marks not removable / unknown are skipped with a re
 // ------------------------------------------------------------------ applying
 
 /** A fake plugin manager that keeps a small in-memory bundle table. */
-function fakeManager({ bundle, installVersion, failInstallOnce = false, failRemove = false, failEnable = false }) {
+function fakeManager({ bundle, installVersion, failInstallOnce = false, failRemove = false, failEnable = false, restartRequired = false, updateBundle = null, failRemoveAfterDrop = false }) {
   const calls = []
   const table = new Map(bundle === null ? [] : [[bundle.name, { ...bundle }]])
   let installs = 0
@@ -276,9 +346,19 @@ function fakeManager({ bundle, installVersion, failInstallOnce = false, failRemo
     },
     removeBundle: async (name) => {
       calls.push(['remove', name])
+      if (failRemoveAfterDrop) { table.delete(name); return { application: 'failed', error: { code: 'bundle-in-use' } } }
       if (failRemove) return { application: 'failed', error: { code: 'bundle-in-use' } }
       table.delete(name)
       return { application: 'applied' }
+    },
+    ...updateBundle === null ? {} : {
+      updateBundle: async (name, version) => {
+        calls.push(['updateBundle', name, version])
+        const answer = await updateBundle(name, version)
+        const installed = answer.application === 'applied' || answer.application === 'restart-required'
+        if (installed) table.set(name, { ...table.get(name), version })
+        return { from: entryOld, to: version, step: 'install', result: answer }
+      },
     },
     installBundle: async (spec, options) => {
       calls.push(['install', spec, options])
@@ -287,7 +367,7 @@ function fakeManager({ bundle, installVersion, failInstallOnce = false, failRemo
       const name = spec.replace(/@[^@]*$/, '')
       const version = spec.endsWith(`@${entryOld}`) ? entryOld : installVersion ?? spec.split('@').pop()
       table.set(name, { name, version, enabled: options.enabled, removable: true })
-      return { application: 'applied' }
+      return { application: restartRequired ? 'restart-required' : 'applied' }
     },
   }
 }
@@ -302,6 +382,14 @@ test('apply: sequence is disable → remove → install(enabled preserved) → v
   assert.deepEqual(manager.calls.map((call) => call[0]), ['enable', 'remove', 'install'])
   assert.deepEqual(manager.calls[2][2], { enabled: true, saveExact: true })
   assert.equal(manager.table.get('p').version, '1.1.0')
+  assert.equal(outcome.restartRequired, false, 'a plain applied result needs no restart')
+})
+
+test('apply: restart-required from the manager survives as restartRequired', async () => {
+  const manager = fakeManager({ bundle: { name: 'p', version: '1.0.0', enabled: true, removable: true }, restartRequired: true })
+  const outcome = await applyUpdate(stateWith(manager), npmEntry(), log)
+  assert.equal(outcome.ok, true, 'restart-required is a success, not a failure')
+  assert.equal(outcome.restartRequired, true, 'the host said the new code is not live yet')
 })
 
 test('apply: a package that was disabled stays disabled', async () => {
@@ -374,7 +462,7 @@ test('run: failure report has reasons + real error; failed version is not retrie
   const manager = fakeManager({ bundle: { name: 'p', version: '1.0.0', enabled: true, removable: true }, failInstallOnce: true })
   state.manager = manager
   const cfg = resolveConfig({ marketModule: marketStub({ p: { kind: 'npm', version: '1.0.0', current: '1.0.0', latest: '1.1.0', updateAvailable: true } }) })
-  const deps = { fetchImpl: fakeFetch({ '/p/1.1.0': {}, '/p/1.2.0': {} }) }
+  const deps = { compat: fakeCompat(), fetchImpl: fakeFetch({ '/p/1.1.0': {}, '/p/1.2.0': {} }) }
 
   const first = await run(state, cfg, log, 'test', deps)
   assert.equal(first.failed.length, 1)
@@ -384,6 +472,9 @@ test('run: failure report has reasons + real error; failed version is not retrie
   const written = JSON.parse(readFileSync(join(state.home, 'autoupdater', 'last-run.json'), 'utf8'))
   assert.equal(written.failed[0].name, 'p')
   assert.ok(existsSync(join(state.home, 'autoupdater', 'failed-versions.json')))
+  const remembered = JSON.parse(readFileSync(join(state.home, 'autoupdater', 'failed-versions.json'), 'utf8'))
+  assert.equal(remembered.p.target, '1.1.0')
+  assert.equal(remembered.p.host, HOST, 'the host that refused it is part of the memory')
 
   const second = await run(state, cfg, log, 'test', deps)
   assert.equal(second.updates.length, 0)
@@ -395,6 +486,51 @@ test('run: failure report has reasons + real error; failed version is not retrie
   assert.equal(third.applied.length, 1)
   assert.equal(third.applied[0].to, '1.2.0')
   assert.ok(!('p' in JSON.parse(readFileSync(join(state.home, 'autoupdater', 'failed-versions.json'), 'utf8'))), 'success clears the memory')
+})
+
+test('alreadyFailed: same host and target is skipped; a host upgrade or a newer version is not', () => {
+  const npm = { kind: 'npm', name: 'p', version: '1.1.0', current: '1.0.0' }
+  assert.equal(alreadyFailed(npm, { target: '1.1.0', host: HOST }, HOST), true)
+  assert.equal(alreadyFailed(npm, { target: '1.1.0', host: '0.2.2-rc.1' }, '0.2.2-rc.3'), false, 'a new host retries the same version')
+  assert.equal(alreadyFailed(npm, { target: '1.1.0' }, HOST), true, 'an entry written before host tracking stays valid')
+  assert.equal(alreadyFailed(npm, { target: '1.0.0', host: HOST }, HOST), false, 'a newer version is offered again')
+  const gitEntry = { kind: 'git', name: 'g', latest: 'owner/repo#aaa' }
+  assert.equal(alreadyFailed(gitEntry, { target: 'owner/repo#aaa', host: HOST }, HOST), true)
+  assert.equal(alreadyFailed(gitEntry, { target: 'owner/repo#bbb', host: HOST }, HOST), false)
+})
+
+test('run: a refusal remembered under an older host is retried after the host upgrade', async () => {
+  const state = makeProfile({ p: '1.0.0' })
+  state.manager = fakeManager({ bundle: { name: 'p', version: '1.0.0', enabled: true, removable: true } })
+  mkdirSync(join(state.home, 'autoupdater'), { recursive: true })
+  writeFileSync(join(state.home, 'autoupdater', 'failed-versions.json'), JSON.stringify({
+    p: { target: '1.1.0', at: '2026-11-12T00:00:00.000Z', error: 'installation rejected', host: HOST },
+  }))
+  const cfg = resolveConfig({ marketModule: marketStub({ p: { kind: 'npm', version: '1.0.0', current: '1.0.0', latest: '1.1.0', updateAvailable: true } }) })
+  const deps = { compat: { available: true, hostVersion: '0.2.2-rc.3' }, fetchImpl: fakeFetch({ '/p/1.1.0': {} }) }
+  const report = await run(state, cfg, log, 'test', deps)
+  assert.equal(report.updates.length, 1, 'the same version is offered again on a different host')
+  assert.equal(report.applied.length, 1)
+})
+
+test('run: the host plugin manager is picked up on a later round when it was missing at startup', async () => {
+  const state = makeProfile({ p: '1.0.0' })
+  const manager = fakeManager({ bundle: { name: 'p', version: '1.0.0', enabled: true, removable: true } })
+  let lookups = 0
+  state.hostCtx = { get: (name) => (name === 'pluginManager' && lookups++ > 0 ? manager : undefined) }
+  const cfg = resolveConfig({ marketModule: marketStub({ p: { kind: 'npm', version: '1.0.0', current: '1.0.0', latest: '1.1.0', updateAvailable: true } }) })
+  const deps = { compat: fakeCompat(), fetchImpl: fakeFetch({ '/p/1.1.0': {} }) }
+
+  const first = await run(state, cfg, log, 'test', deps)
+  assert.equal(first.applied.length, 0, 'nothing goes through the manager yet')
+  assert.match(first.failed[0].error, /headless plugin command is not available/)
+  assert.equal(state.manager, undefined)
+
+  const second = await run(state, cfg, log, 'test', deps)
+  assert.equal(second.applied.length, 1, 'the manager is used from now on')
+  assert.ok(manager.calls.some((call) => call[0] === 'install'))
+  const remembered = JSON.parse(readFileSync(join(state.home, 'autoupdater', 'failed-versions.json'), 'utf8'))
+  assert.deepEqual(Object.keys(remembered), [], 'an environment failure is not remembered')
 })
 
 test('run: idempotent — after a successful update the next run has no updates', async () => {
@@ -457,4 +593,67 @@ test('order: registry facts are read before the host version is resolved', async
   const fetchImpl = async (url) => { events.push('fetch'); return fakeFetch({ '/p/1.1.0': {}, '/q/1.1.0': {} })(url) }
   await buildPlan({ rows: [row('p', '1.0.0', '1.1.0'), row('q', '1.0.0', '1.1.0')] }, state, cfgDefault, { compat, fetchImpl, log })
   assert.deepEqual(events, ['fetch', 'fetch', 'host'])
+})
+
+// ------------------------------------------------------------------ the host's own update path
+
+test('apply: the host updateBundle is preferred — no remove, and a restart flag comes through', async () => {
+  const manager = fakeManager({
+    bundle: { name: 'p', version: '1.0.0', enabled: true, removable: true },
+    updateBundle: async () => ({ application: 'restart-required' }),
+  })
+  const outcome = await applyUpdate(stateWith(manager), npmEntry(), log)
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.action, 'update')
+  assert.equal(outcome.restartRequired, true)
+  assert.deepEqual(manager.calls.map((call) => call[0]), ['updateBundle'], 'no disable/remove/install dance')
+  assert.equal(manager.table.get('p').version, '1.1.0')
+})
+
+test('apply: a refused host update is a failure blamed on the target version', async () => {
+  const manager = fakeManager({
+    bundle: { name: 'p', version: '1.0.0', enabled: true, removable: true },
+    updateBundle: async () => ({ application: 'failed', error: { code: 'bundle-in-use', diagnostic: 'bundle-in-use' } }),
+  })
+  const outcome = await applyUpdate(stateWith(manager), npmEntry(), log)
+  assert.equal(outcome.ok, false)
+  assert.match(outcome.error, /update failed: .*bundle-in-use/)
+  assert.equal(outcome.blameTarget, true, 'the next run must not retry the same target')
+})
+
+test('apply: a cancelled host update is not blamed on the version', async () => {
+  const manager = fakeManager({
+    bundle: { name: 'p', version: '1.0.0', enabled: true, removable: true },
+    updateBundle: async () => ({ application: 'cancelled' }),
+  })
+  const outcome = await applyUpdate(stateWith(manager), npmEntry(), log)
+  assert.equal(outcome.ok, false)
+  assert.equal(outcome.blameTarget, undefined, 'the user cancelling says nothing about the version')
+})
+
+// ------------------------------------------------------------------ manual runs and damaged removals
+
+test('run: a manual update retries the version the automatic runs keep skipping', async () => {
+  const state = makeProfile({ p: '1.0.0' })
+  mkdirSync(join(state.home, 'autoupdater'), { recursive: true })
+  writeFileSync(join(state.home, 'autoupdater', 'failed-versions.json'), JSON.stringify({ p: { target: '1.1.0', at: '2026-11-15T00:00:00.000Z', error: 'boom', host: HOST } }))
+  state.manager = fakeManager({ bundle: { name: 'p', version: '1.0.0', enabled: true, removable: true } })
+  const cfg = resolveConfig({ marketModule: marketStub({ p: { kind: 'npm', version: '1.0.0', current: '1.0.0', latest: '1.1.0', updateAvailable: true } }) })
+  const deps = { compat: fakeCompat(), fetchImpl: fakeFetch({ '/p/1.1.0': {} }) }
+
+  const automatic = await run(state, cfg, log, 'test', deps)
+  assert.equal(automatic.updates.length, 0, 'automatic runs keep skipping it')
+
+  const manual = await run(state, cfg, log, 'test', { ...deps, manual: { apply: true } })
+  assert.equal(manual.applied.length, 1, 'the user asked for it, so it is tried once more')
+  assert.ok(!('p' in JSON.parse(readFileSync(join(state.home, 'autoupdater', 'failed-versions.json'), 'utf8'))))
+})
+
+test('apply: a removal that fails after dropping the package puts it back', async () => {
+  const manager = fakeManager({ bundle: { name: 'p', version: '1.0.0', enabled: true, removable: true }, failRemoveAfterDrop: true })
+  const outcome = await applyUpdate(stateWith(manager), npmEntry(), log)
+  assert.equal(outcome.ok, false)
+  assert.match(outcome.error, /remove failed: bundle-in-use/)
+  assert.match(outcome.error, /put back p@1\.0\.0/)
+  assert.equal(manager.table.get('p').version, '1.0.0', 'the profile is not left short of the package')
 })

@@ -101,8 +101,8 @@ openspec archive <name> -y                                # 6 完成后归档，
 - **不装宿主保护包**：`removable=false` 的 bundle（`@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`）一律跳过。
 - **有 agent 在跑就整轮只报告**：`hostCtx.get('agents')` → `status === 'running'`，与市场 `runningAgentIds` 同一判定。
 - **只装精确版本**：npm 源安装市场报告的那个精确版本（`saveExact`），不是 `latest` 漂移值；应用前还要做 registry 存在性校验。
-- **不用系统 pnpm**：真实 profile 只走宿主自带的 pnpm 11.8.0（`resources/runtime/x64/primary-runtime`）。系统 pnpm 12.14.0 会破坏 lockfile。
-- **不手写 profile 清单**：装插件只能用宿主的 `plugin_manager` 工具，不手改 `package.json` / `cordis.patch.yml`，不在 profile 目录里跑 pnpm。
+- **不用系统 pnpm**：真实 profile 只走宿主自带的 pnpm（随客户端版本变化：社区 NEXT 2.0.22 为 11.8.0，官方 0.2.2-rc.3 为 11.28.5）。系统 pnpm 12.14.0 会破坏 lockfile。
+- **不手写 profile 清单**：装插件只走两条官方通道——宿主的 `plugin_manager` 服务，或在宿主没有该服务时用宿主自带的 CLI（`dsh plugin --profile <name> add <spec>`，它内部仍用自带 pnpm）。不手改 `package.json` / `cordis.patch.yml`，不用系统 pnpm 在 profile 目录里跑命令。
 - **插件源码必须装在纯 ASCII 路径**（如 `C:\Users\fivez\.dsh\plugins\dsh-ever-autoupdater`）——中文/空格路径不适合做 `file:` spec。
 - **不装第三方 updater**、不装 `dsh-purge`、不走市场 HTTP API（桌面端对外部请求一律 403）、不启用被禁用的 `tool-plugin-manager` / `tool-plugin-market`。
 

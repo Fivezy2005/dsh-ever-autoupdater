@@ -15,6 +15,7 @@ window.__ModuleLoader__.load({
 		 */
 		const SECTION_ID = 'dsh-ever-autoupdater';
 		const SECTION_ORDER = 153; // right below the hook section (152)
+		const NOTICE_ID = 'dsh-ever-autoupdater-notice';
 		const API = 'api/dsh-ever-autoupdater/';
 		const POLL_MS = 15000;
 		const FETCH_TIMEOUT_MS = 20000;
@@ -75,6 +76,9 @@ window.__ModuleLoader__.load({
 			working: '处理中…',
 			done: '完成',
 			updatedN: '已更新 {n} 个',
+			appliedToast: '已装好 {n} 个插件，请重启后生效',
+			appliedToastLive: '已装好 {n} 个插件，已即时生效',
+			withFailed: '，另有 {n} 个失败',
 			time: { now: '刚刚', min: '{n} 分钟前', hour: '{n} 小时前', day: '{n} 天前', in: '{t} 后' },
 		};
 		const en = {
@@ -132,6 +136,9 @@ window.__ModuleLoader__.load({
 			working: 'Working…',
 			done: 'Done',
 			updatedN: '{n} updated',
+			appliedToast: 'Installed {n} plugin update(s) — restart to load them',
+			appliedToastLive: 'Installed {n} plugin update(s) — already live',
+			withFailed: ', {n} failed',
 			time: { now: 'just now', min: '{n} min ago', hour: '{n} h ago', day: '{n} d ago', in: 'in {t}' },
 		};
 
@@ -247,12 +254,18 @@ window.__ModuleLoader__.load({
 			const style = document.createElement('style');
 			style.id = 'dsh-ever-autoupdater-styles-2';
 			style.textContent = [
-				'.dau-root{--dau-fg:var(--dsw-alias-label-primary,currentColor);--dau-fg2:var(--dsw-alias-label-secondary,color-mix(in srgb,currentColor 65%,transparent));--dau-line:var(--dsw-alias-border-l2,color-mix(in srgb,currentColor 12%,transparent));--dau-hover:var(--dsw-alias-interactive-bg-hover,color-mix(in srgb,currentColor 8%,transparent));--dau-fill:var(--dsw-alias-bg-layer-3,color-mix(in srgb,currentColor 6%,transparent));--dau-accent:var(--dsw-alias-state-business-primary,#2563eb);--dau-on-accent:var(--dsw-alias-state-business-on-primary,#fff);--dau-ok:var(--dsw-alias-state-success-primary,#10b981);--dau-bad:var(--dsw-alias-state-error-primary,#dc2626);--dau-warn:var(--dsw-alias-state-warn-primary,#d97706);--dau-base:var(--dsw-alias-bg-base,#fff);--dau-radius:var(--dsw-radius-md,10px);display:flex;flex-direction:column;gap:28px;width:100%;color:var(--dau-fg)}',
+				'.dau-root,.dau-layer{--dau-fg:var(--dsw-alias-label-primary,currentColor);--dau-fg2:var(--dsw-alias-label-secondary,color-mix(in srgb,currentColor 65%,transparent));--dau-line:var(--dsw-alias-border-l2,color-mix(in srgb,currentColor 12%,transparent));--dau-hover:var(--dsw-alias-interactive-bg-hover,color-mix(in srgb,currentColor 8%,transparent));--dau-fill:var(--dsw-alias-bg-layer-3,color-mix(in srgb,currentColor 6%,transparent));--dau-accent:var(--dsw-alias-state-business-primary,#2563eb);--dau-on-accent:var(--dsw-alias-state-business-on-primary,#fff);--dau-ok:var(--dsw-alias-state-success-primary,#10b981);--dau-bad:var(--dsw-alias-state-error-primary,#dc2626);--dau-warn:var(--dsw-alias-state-warn-primary,#d97706);--dau-base:var(--dsw-alias-bg-base,#fff);--dau-radius:var(--dsw-radius-md,10px);display:flex;flex-direction:column;gap:28px;width:100%;color:var(--dau-fg)}',
 				'.dau-head{display:flex;flex-direction:column;gap:4px}',
 				'.dau-title{font-size:1.9em;font-weight:700;line-height:1.2}',
 				'.dau-sub{font-size:.85em;color:var(--dau-fg2)}',
-				'.dau-toast{padding:8px 12px;border-radius:var(--dau-radius);background:var(--dau-fill);font-size:.9em;line-height:1.5;word-break:break-word}',
-				'.dau-toast[hidden]{display:none}',
+				'.dau-layer{position:fixed;right:16px;bottom:16px;z-index:60;display:flex;flex-direction:column;align-items:flex-end;gap:8px;pointer-events:none}',
+				'.dau-note{max-width:340px;padding:10px 14px;border-radius:var(--dau-radius);border:1px solid var(--dau-line);background:var(--dau-base);color:var(--dau-fg);box-shadow:0 10px 28px color-mix(in srgb,var(--dau-fg) 18%,transparent);font-size:.9em;line-height:1.5;word-break:break-word;opacity:1;transform:translateY(0);transition:opacity .18s ease,transform .18s ease}',
+				'.dau-note[hidden]{display:none}',
+				'.dau-hint{font-size:.85em;line-height:1.5;color:var(--dau-fg2);word-break:break-word}',
+				'.dau-hint[hidden]{display:none}',
+				'.dau-hint.dau-hint-bad{color:var(--dau-bad)}',
+				'.dau-note.dau-note-bad{border-color:color-mix(in srgb,var(--dau-bad) 45%,var(--dau-line))}',
+				'@media (prefers-reduced-motion:reduce){.dau-note{transition:none!important}}',
 				'.dau-h{margin:0 0 2px;font-size:1.05em;font-weight:600;line-height:1.4}',
 				'.dau-list{display:flex;flex-direction:column}',
 				'.dau-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid var(--dau-line)}',
@@ -293,38 +306,127 @@ window.__ModuleLoader__.load({
 			document.head.appendChild(style);
 		}
 
+		// ---- frame-wide notices ------------------------------------------------------------------
+
+		/** Listeners of the floating layer; the settings page talks to the user through them. */
+		const noticeListeners = new Set();
+
+		/** Show a short notice over whatever page is open. `ms === 0` keeps it until replaced. */
+		function publish(text, bad, ms) {
+			for (const listener of noticeListeners) {
+				try { listener(text, bad, ms); } catch { /* one dead listener must not break the rest */ }
+			}
+		}
+
+		/** One sentence for a set of installed plugins: restart needed, or already live. */
+		function installedNotice(applied) {
+			const restart = applied.some((item) => item.restartRequired === true);
+			return t(restart ? 'appliedToast' : 'appliedToastLive', { n: applied.length });
+		}
+
+		/**
+		 * The frame-wide notice layer (`shell.overlay`): one small box in the corner, over every
+		 * column, click-through and gone on its own. It also watches the overview, so a background
+		 * run announces itself whether or not the settings page is open.
+		 */
+		function mountNotice(node) {
+			ensureStyles();
+			const layer = el('div', 'dau-layer');
+			const box = el('div', 'dau-note');
+			box.hidden = true;
+			box.setAttribute('role', 'status');
+			layer.appendChild(box);
+			node.appendChild(layer);
+
+			let disposed = false;
+			let timer = null;
+			let poll = null;
+			let seenRunAt = null; // the run already announced, so a poll never repeats it
+
+			function show(text, bad, ms) {
+				if (timer) { clearTimeout(timer); timer = null; }
+				box.textContent = text || '';
+				box.className = 'dau-note' + (text && bad ? ' dau-note-bad' : '');
+				box.hidden = !text;
+				if (text && ms > 0) timer = setTimeout(() => { timer = null; show(''); }, ms);
+			}
+
+			/**
+			 * A run that finished since the last poll: say how many plugins were installed and whether
+			 * a restart is needed. The first poll only records the run already there, so opening the app
+			 * never replays old news.
+			 */
+			function announce(d) {
+				const run = d.lastRun;
+				const at = run && run.at ? run.at : null;
+				if (at === null || at === seenRunAt) return;
+				const first = seenRunAt === null;
+				seenRunAt = at;
+				const applied = run.applied || [];
+				if (first || applied.length === 0) return;
+				// Only an automatic run calls attention to itself; a manual update already has the
+				// user's eyes on the page, so it stays quiet.
+				if (run.reason === 'manual') return;
+				show(installedNotice(applied), false, 3000);
+			}
+
+			async function refresh() {
+				try {
+					const data = await getJson('overview');
+					if (!disposed) announce(data);
+				} catch {
+					// The settings page reports read failures; the notice layer stays quiet.
+				}
+			}
+
+			noticeListeners.add(show);
+			void refresh();
+			poll = setInterval(() => { void refresh(); }, POLL_MS);
+			return () => {
+				disposed = true;
+				noticeListeners.delete(show);
+				if (timer) clearTimeout(timer);
+				if (poll) clearInterval(poll);
+				try { layer.remove(); } catch { /* detached */ }
+			};
+		}
+
 		function mountInto(node) {
 			ensureStyles();
 			const root = el('div', 'dau-root');
 			const head = el('header', 'dau-head');
 			head.appendChild(el('div', 'dau-title', t('title')));
 			head.appendChild(el('div', 'dau-sub', t('sub')));
-			const toastEl = el('div', 'dau-toast');
-			toastEl.hidden = true;
-			toastEl.setAttribute('role', 'status');
 			// A fixed skeleton: each block is replaced on its own, and only when its data changed.
 			const hosts = { status: el('div'), pending: el('div'), settings: el('div'), history: el('div') };
+			const hint = el('div', 'dau-hint');
+			hint.hidden = true;
+			hint.setAttribute('role', 'status');
 			root.appendChild(head);
-			root.appendChild(toastEl);
+			root.appendChild(hint);
 			for (const host of Object.values(hosts)) root.appendChild(host);
 			node.appendChild(root);
 
 			let disposed = false;
 			let busy = false;
 			let timer = null;
-			let toastTimer = null;
+			let hintTimer = null;
 			let loadFailedShown = false;
 			let editing = false; // a field of the settings form has focus → never replace it under the user
 			let last = null;
 			const signatures = {};
 
-			/** Change the notice bar in place — never rebuilds the page. */
-			function say(text, bad, sticky) {
-				if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
-				toastEl.textContent = text || '';
-				toastEl.className = 'dau-toast' + (text ? (bad ? ' dau-bad' : ' dau-good') : '');
-				toastEl.hidden = !text;
-				if (text && !sticky) toastTimer = setTimeout(() => { toastTimer = null; say(''); }, 8000);
+			/**
+			 * Operation feedback for what the user did here — saved, working, refused — as one plain
+			 * line under the header. A finished automatic update is the only thing that uses the
+			 * frame-wide notice instead.
+			 */
+			function say(text, bad, sticky, ms) {
+				if (hintTimer) { clearTimeout(hintTimer); hintTimer = null; }
+				hint.textContent = text || '';
+				hint.className = 'dau-hint' + (text && bad ? ' dau-hint-bad' : '');
+				hint.hidden = !text;
+				if (text && !sticky) hintTimer = setTimeout(() => { hintTimer = null; say(''); }, ms || 8000);
 			}
 			function setBusy(value) {
 				busy = value;
@@ -377,7 +479,9 @@ window.__ModuleLoader__.load({
 					if (!window.confirm(t('confirmBusy', { n: (result.runningAgents || []).length }))) { await refresh(); return; }
 					result = await act({ action: 'update', names, confirmed: true });
 				}
-				if (result && result.report) say(t('updatedN', { n: (result.report.applied || []).length }), (result.report.failed || []).length > 0);
+				// The manual run says the same thing a background run does: what landed, and whether it is live.
+				// A manual update reports through the page's own history, never through the notice.
+				if (result && result.report && (result.report.failed || []).length > 0) say(t('withFailed', { n: result.report.failed.length }), true);
 				await refresh();
 			}
 
@@ -581,6 +685,23 @@ window.__ModuleLoader__.load({
 			});
 		}
 
+		/** React wrapper for the frame-wide layer; the ref callback with null unmounts it. */
+		function NoticeLayer() {
+			const react = require('react');
+			let dispose = null;
+			return react.createElement('div', {
+				ref: (node) => {
+					if (node) {
+						if (dispose) return;
+						dispose = mountNotice(node);
+					} else if (dispose) {
+						try { dispose(); } catch { /* node already detached */ }
+						dispose = null;
+					}
+				},
+			});
+		}
+
 		/** Client plugin entry: DSH calls apply(ctx) on the browser half. */
 		module.exports.apply = function apply(ctx) {
 			ctx.slots.inject('settings.section', () => {
@@ -591,6 +712,15 @@ window.__ModuleLoader__.load({
 						order: SECTION_ORDER,
 						label: () => t('title'),
 					}, UpdaterSection);
+					return () => { try { unregister(); } catch { /* already gone */ } };
+				} catch {
+					return () => {};
+				}
+			});
+			// The floating notice lives on its own, outside the settings page.
+			ctx.slots.inject('shell.overlay', () => {
+				try {
+					const unregister = ctx.slots.register({ name: 'shell.overlay', id: NOTICE_ID, order: 10 }, NoticeLayer);
 					return () => { try { unregister(); } catch { /* already gone */ } };
 				} catch {
 					return () => {};

@@ -293,6 +293,24 @@ export function createScheduler({
 
 // ------------------------------------------------------------------ one cycle
 
+/**
+ * Pick up the host's plugin manager if it appeared after this plugin was loaded.
+ *
+ * The official desktop registers `pluginManager` while the composition comes up, so a
+ * check that runs during boot can see `undefined`; later runs see the real service and
+ * then use the transactional route (disable → remove → install → verify → rollback)
+ * instead of the headless command.
+ */
+function refreshManager(state, log) {
+  if (state.manager !== undefined) return
+  const hostCtx = state.hostCtx
+  if (hostCtx === undefined || typeof hostCtx.get !== 'function') return
+  const manager = hostCtx.get('pluginManager')
+  if (manager === undefined) return
+  state.manager = manager
+  log.info('the host plugin manager is available — updates go through it from now on')
+}
+
 /** One check-and-apply cycle. */
 export async function run(state, cfg, log, reason, deps = {}) {
   if (state.running) {
@@ -300,6 +318,7 @@ export async function run(state, cfg, log, reason, deps = {}) {
     return null
   }
   state.running = true
+  refreshManager(state, log)
   const report = {
     at: new Date().toISOString(),
     reason,
@@ -392,7 +411,7 @@ export async function run(state, cfg, log, reason, deps = {}) {
           report.rolledBack.push({ name: entry.name, ...outcome.rollback })
         }
         if (outcome.blameTarget === true) {
-          failedStore[entry.name] = { target: entry.version ?? entry.latest ?? entry.target, at: new Date().toISOString(), error: outcome.error }
+          failedStore[entry.name] = { target: entry.version ?? entry.latest ?? entry.target, at: new Date().toISOString(), error: outcome.error, host: report.host?.version ?? null }
         }
         log.warn(`could not update ${entry.name}: ${outcome.error}`)
       }
@@ -535,7 +554,10 @@ export async function buildPlan(detected, state, cfg, deps = {}) {
       continue
     }
     const failedBefore = failedStore[row.name]
-    if (failedBefore !== undefined && alreadyFailed(entry, failedBefore)) {
+    // A manual "update now" is the user's own command: try the version that failed before once more.
+    // Automatic runs keep skipping it, so a broken release cannot loop every check.
+    const retryFailed = deps.manual?.apply === true
+    if (!retryFailed && failedBefore !== undefined && alreadyFailed(entry, failedBefore, host.version)) {
       rejected(row, `failed before (${failedBefore.target}) and nothing newer has been published — not retried`)
       continue
     }
@@ -546,7 +568,12 @@ export async function buildPlan(detected, state, cfg, deps = {}) {
   return { plan, skipped, host }
 }
 
-function alreadyFailed(entry, failedBefore) {
+/**
+ * Was this exact target already tried and refused? A refusal can be the host's verdict on
+ * this host version ("needs 0.2.2-rc.2, you run 0.2.2-rc.3"), so a host upgrade clears it.
+ */
+export function alreadyFailed(entry, failedBefore, hostVersion = null) {
+  if (typeof failedBefore.host === 'string' && failedBefore.host !== hostVersion) return false
   if (entry.kind === 'npm') return compareVersions(entry.version, failedBefore.target) <= 0
   return entry.latest === failedBefore.target
 }
@@ -704,21 +731,48 @@ export async function applyUpdate(state, entry, log) {
   const wasEnabled = before.enabled === true
   const oldVersion = before.version ?? entry.current ?? null
 
+  // The host's own update path: it unloads with HMR, installs the exact version and puts the old
+  // one back when the install fails. Our manual sequence below cannot unload a running plugin, so
+  // the host answers `bundle-in-use` for anything it could not remove.
+  if (entry.kind === 'npm' && typeof manager.updateBundle === 'function' && SEMVER_EXACT.test(entry.version ?? '')) {
+    const updated = await call(() => manager.updateBundle(entry.name, entry.version))
+    const result = updated && typeof updated === 'object' && 'result' in updated ? updated.result ?? {} : null
+    if (result !== null) {
+      if (result.application === 'failed') return { ok: false, error: `update failed: ${describeFailure(result)}`, blameTarget: true }
+      if (result.application === 'cancelled') return { ok: false, error: 'the host cancelled the update' }
+      const problem = await verifyInstalled(manager, entry, { oldVersion, wasEnabled })
+      if (problem === null) return { ok: true, action: 'update', restartRequired: result.application === 'restart-required' }
+      return { ok: false, error: problem, blameTarget: true }
+    }
+    log.warn(`the host did not answer updateBundle(${entry.name}) with a result — falling back to remove and install`)
+  }
+
   if (wasEnabled) {
     const disabled = await call(() => manager.setBundleEnabled(entry.name, false))
     if (failed(disabled)) return { ok: false, error: `disable failed: ${describeFailure(disabled)}` }
   }
   const removal = await call(() => manager.removeBundle(entry.name))
   if (failed(removal)) {
-    if (wasEnabled) await call(() => manager.setBundleEnabled(entry.name, true))
-    return { ok: false, error: `remove failed: ${describeFailure(removal)}` }
+    // The host can drop the dependency and the bundle row before it refuses to reload the running
+    // copy, so a "failed" removal may still have taken the package away: check, and put it back.
+    const listed = await call(async () => (await manager.listBundles()).some((bundle) => bundle.name === entry.name))
+    if (listed === true) {
+      if (wasEnabled) await call(() => manager.setBundleEnabled(entry.name, true))
+      return { ok: false, error: `remove failed: ${describeFailure(removal)}` }
+    }
+    const restored = await restore(manager, entry, { oldVersion, wasEnabled })
+    const note = restored.ok === true
+      ? ` — it had already been dropped from the profile, put back ${restored.spec}`
+      : ` — it had already been dropped from the profile and could not be put back: ${restored.error}`
+    return { ok: false, error: `remove failed: ${describeFailure(removal)}${note}`, rollback: restored }
   }
 
   const options = { enabled: wasEnabled, saveExact: entry.kind === 'npm' }
   const installed = await call(() => manager.installBundle(entry.target, options))
   let problem = failed(installed) ? `install failed: ${describeFailure(installed)}` : null
   if (problem === null) problem = await verifyInstalled(manager, entry, { oldVersion, wasEnabled })
-  if (problem === null) return { ok: true, action: 'reinstall' }
+  // `restart-required` is the manager telling us the new code is on disk but not live yet.
+  if (problem === null) return { ok: true, action: 'reinstall', restartRequired: installed?.application === 'restart-required' }
 
   const rollback = await restore(manager, entry, { oldVersion, wasEnabled })
   return { ok: false, error: problem, rollback, blameTarget: true }
@@ -758,11 +812,52 @@ async function restore(manager, entry, { oldVersion, wasEnabled }) {
     : { attempted: true, ok: true, spec }
 }
 
-/** What a failed child process said: stderr first, then stdout, then the exit code. */
+/**
+ * What a failed child process said: stderr first, then stdout, then the exit code.
+ * A crash dump ends with `}` and `Node.js vX`, so the line that actually names the
+ * problem is picked up from anywhere in the output instead of only the tail.
+ */
 export function describeProcessFailure(result) {
-  const lastLines = (text) => String(text ?? '').trim().split('\n').slice(-3).join(' ').trim()
-  const detail = lastLines(result.stderr) || lastLines(result.stdout)
-  return detail === '' ? `exit code ${result.status}` : detail
+  const lines = (text) => String(text ?? '').split(/\r?\n/).map((line) => line.trim())
+    .filter((line) => line !== '' && !/^[}{)\];,]+$/.test(line))
+  const picked = lines(result.stderr)
+  const output = picked.length > 0 ? picked : lines(result.stdout)
+  if (output.length === 0) return `exit code ${result.status}`
+  const tail = output.slice(-3).join(' ')
+  // A failing `dsh plugin` run still prints "dsh: warning: … incompatible …" lines for
+  // unrelated plugins before the real error, so the plain "dsh: " prefix is not enough.
+  const reason = output.find((line) => /installation rejected|ERR_[A-Z_]+|^(?:Error|error):|Cannot find module|npm error/i.test(line))
+    ?? output.find((line) => /^dsh: /.test(line) && !/^dsh: warning:/i.test(line))
+  const detail = reason !== undefined && !tail.includes(reason) ? `${reason} — ${tail}` : tail
+  return detail.slice(0, 600)
+}
+
+/**
+ * Where this installation keeps its headless plugin command.
+ *
+ * The official desktop bundles the full `dsh` CLI, whose `plugin` subcommand forwards
+ * its arguments to pnpm inside the profile directory (`dsh plugin --profile <name>
+ * add <spec>`), and needs `--expose-internals` to start. The community DSH NEXT build
+ * ships a thin `plugin-cli.js` that takes `<profile> <action> <target>` instead. Both
+ * perform the same operation; only the entry point and the argument shape differ.
+ */
+export function headlessCli(execPath = process.execPath, exists = existsSync) {
+  const asar = join(dirname(execPath), 'resources', 'app.asar')
+  const candidates = [
+    {
+      build: 'official',
+      cli: join(asar, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js'),
+      prefix: ['--expose-internals'],
+      args: (profileName, action, target) => ['plugin', '--profile', profileName, action, target],
+    },
+    {
+      build: 'next',
+      cli: join(asar, 'lib', 'plugin-cli.js'),
+      prefix: [],
+      args: (profileName, action, target) => [profileName, action, target],
+    },
+  ]
+  return candidates.find((candidate) => exists(candidate.cli)) ?? null
 }
 
 /**
@@ -773,19 +868,36 @@ export function describeProcessFailure(result) {
  */
 function headlessApply(state, entry) {
   const exe = process.execPath
-  const cli = join(dirname(exe), 'resources', 'app.asar', 'lib', 'plugin-cli.js')
-  if (!existsSync(exe) || !existsSync(dirname(cli))) {
-    return { ok: false, error: 'the headless plugin command is not available in this installation' }
+  const command = headlessCli(exe)
+  if (!existsSync(exe) || command === null) {
+    return { ok: false, error: 'the headless plugin command is not available in this installation (looked for the dsh CLI and plugin-cli.js under resources/app.asar)' }
   }
   const external = externalFor(entry)
-  const result = spawnSync(exe, [cli, state.profileName, external.action, external.target], {
+  const args = [...command.prefix, command.cli, ...command.args(state.profileName, external.action, external.target)]
+  const result = spawnSync(exe, args, {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: state.home },
     encoding: 'utf8',
     timeout: 300_000,
   })
   if (result.error) return { ok: false, error: describe(result.error) }
-  if (result.status !== 0) return { ok: false, error: describeProcessFailure(result) }
+  if (result.status !== 0) return { ok: false, error: describeProcessFailure(result), blameTarget: true }
+  if (entry.kind === 'npm' && typeof entry.version === 'string') {
+    const onDisk = installedVersion(state.profileDir, entry.name)
+    if (onDisk !== entry.version) {
+      return { ok: false, error: `the command finished, but the installed version is ${onDisk ?? 'missing'} instead of ${entry.version}`, blameTarget: true }
+    }
+  }
   return { ok: true, action: external.action, restartRequired: true }
+}
+
+/** The version the profile has on disk for a package, or null when it is not there. */
+export function installedVersion(profileDir, name) {
+  try {
+    const manifest = JSON.parse(readFileSync(join(profileDir, 'node_modules', ...name.split('/'), 'package.json'), 'utf8'))
+    return typeof manifest.version === 'string' ? manifest.version : null
+  } catch {
+    return null
+  }
 }
 
 /** The agents that are currently running — updating under them is not safe. */

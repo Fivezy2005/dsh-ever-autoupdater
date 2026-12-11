@@ -30,30 +30,40 @@ test('client: the factory returns the exports (apply + inject) — returning not
   assert.equal(JSON.stringify(exports.inject), '["slots"]') // the array comes from another realm
 })
 
-test('client: apply seats a settings.section slot once the settings page exists, and removes it', () => {
+test('client: apply seats the settings section and the frame-wide notice layer, and removes both', () => {
   const [spec] = load()
   const exports = spec.factory(() => ({}))
   const registered = []
   const unregistered = []
-  let injectCallback
+  const waits = new Map()
   exports.apply({
     slots: {
-      inject: (name, callback) => { assert.equal(name, 'settings.section'); injectCallback = callback },
+      inject: (name, callback) => { waits.set(name, callback) },
       register: (meta, component) => { registered.push({ meta, component }); return () => unregistered.push(meta.id) },
     },
   })
-  assert.equal(registered.length, 0, 'nothing is registered before the page asks')
-  const dispose = injectCallback()
-  assert.equal(registered.length, 1)
-  const { meta, component } = registered[0]
-  assert.equal(meta.name, 'settings.section')
-  assert.equal(meta.id, 'dsh-ever-autoupdater')
-  assert.equal(typeof meta.order, 'number')
-  assert.equal(typeof meta.label(), 'string')
-  assert.notEqual(meta.label(), '')
-  assert.equal(typeof component, 'function')
-  dispose()
-  assert.deepEqual(unregistered, ['dsh-ever-autoupdater'])
+  assert.equal(registered.length, 0, 'nothing is registered before the host asks')
+  assert.deepEqual([...waits.keys()], ['settings.section', 'shell.overlay'])
+
+  const disposePage = waits.get('settings.section')()
+  const disposeNotice = waits.get('shell.overlay')()
+  assert.equal(registered.length, 2)
+
+  const page = registered.find((r) => r.meta.name === 'settings.section')
+  assert.equal(page.meta.id, 'dsh-ever-autoupdater')
+  assert.equal(typeof page.meta.order, 'number')
+  assert.equal(typeof page.meta.label(), 'string')
+  assert.notEqual(page.meta.label(), '')
+  assert.equal(typeof page.component, 'function')
+
+  const notice = registered.find((r) => r.meta.name === 'shell.overlay')
+  assert.equal(notice.meta.id, 'dsh-ever-autoupdater-notice', 'an id of our own, so shipped entries stay')
+  assert.equal(typeof notice.meta.label, 'undefined', 'a floating layer has no label of its own')
+  assert.equal(typeof notice.component, 'function')
+
+  disposePage()
+  disposeNotice()
+  assert.deepEqual(unregistered.sort(), ['dsh-ever-autoupdater', 'dsh-ever-autoupdater-notice'])
 })
 
 test('client: network text is rendered as text only (no innerHTML / eval)', () => {
@@ -106,7 +116,7 @@ const overview = () => ({
   failedVersions: {}, skippedVersions: {},
 })
 
-async function mounted(data) {
+async function mounted(data, hooks = {}) {
   const { document, make } = fakeDom()
   const timers = []
   const sandbox = {
@@ -116,26 +126,32 @@ async function mounted(data) {
     AbortSignal,
     setInterval: (fn) => { timers.push(fn); return timers.length },
     clearInterval: () => {},
-    setTimeout: () => 0,
+    setTimeout: (fn, ms) => { (hooks.timeouts ||= []).push([fn, ms]); return (hooks.timeouts ||= []).length },
     clearTimeout: () => {},
     Date,
   }
   vm.runInNewContext(source, sandbox)
   const exports = sandbox.spec.factory((name) => (name === 'react' ? { createElement: (tag, props) => props } : {}))
-  let component
-  exports.apply({ slots: { inject: (_n, cb) => cb(), register: (_m, c) => { component = c; return () => {} } } })
-  const props = component()
-  const host = make('div')
-  props.ref(host)
+  const components = {}
+  exports.apply({ slots: { inject: (_n, cb) => cb(), register: (meta, c) => { components[meta.name] = c; return () => {} } } })
+  const mount = async (name) => {
+    const props = components[name]()
+    const host = make('div')
+    props.ref(host)
+    return { host, root: host.children[0] }
+  }
+  const page = await mount('settings.section')
+  const overlay = await mount('shell.overlay')
   await new Promise((r) => setImmediate(r))
-  const root = host.children[0]
-  return { root, poll: timers[0], host, props }
+  // The layer's own poll watches for finished runs; the page's poll refreshes the page.
+  const [poll, noticePoll] = timers
+  return { root: page.root, host: page.host, poll, notice: overlay.root, noticePoll, props: page }
 }
 
 test('client: a poll with unchanged data rebuilds nothing (no flicker)', async () => {
   const data = { current: overview() }
   const { root, poll } = await mounted(data)
-  const blocks = root.children.slice(2) // after header + notice bar
+  const blocks = root.children.slice(2) // after the header + operation hint
   assert.equal(blocks.length, 4)
   assert.ok(blocks.every((b) => b.replaced === 1), 'first load paints every block exactly once')
   for (let i = 0; i < 3; i++) { await poll(); await new Promise((r) => setImmediate(r)) }
@@ -165,4 +181,53 @@ test('client: the settings form is not replaced while it has focus', async () =>
   settings.listeners.focusout[0]()
   await poll(); await new Promise((r) => setImmediate(r))
   assert.equal(settings.replaced, 2, 'focus left → new value shown')
+})
+
+test('client: the floating notice reports a finished run for three seconds — once', async () => {
+  const data = { current: overview() }
+  const hooks = {}
+  const { notice, noticePoll } = await mounted(data, hooks)
+  const box = notice.children[0]
+  assert.equal(box.hidden, true, 'opening the app never replays the run that was already there')
+
+  const applied = [{ name: 'a', from: '1.0.0', to: '1.1.0', restartRequired: true }]
+  data.current = { ...overview(), lastRun: { ...overview().lastRun, at: '2026-11-15T08:50:50.126Z', applied } }
+  await noticePoll(); await new Promise((r) => setImmediate(r))
+  assert.equal(box.hidden, false, 'a background run finished while the app was open')
+  assert.match(box._text, /已装好 1 个插件，请重启后生效/)
+  const last = hooks.timeouts.at(-1)
+  assert.equal(last[1], 3000, 'the notice removes itself after three seconds')
+
+  last[0]()
+  assert.equal(box.hidden, true, 'gone on its own')
+
+  await noticePoll(); await new Promise((r) => setImmediate(r))
+  assert.equal(box.hidden, true, 'the same run is never announced twice')
+})
+
+test('client: a run that needed no restart says it is already live', async () => {
+  const data = { current: overview() }
+  const { notice, noticePoll } = await mounted(data)
+  const box = notice.children[0]
+  data.current = { ...overview(), lastRun: { ...overview().lastRun, at: '2026-11-15T09:00:00.000Z', applied: [{ name: 'a', from: '1.0.0', to: '1.1.0', restartRequired: false }] } }
+  await noticePoll(); await new Promise((r) => setImmediate(r))
+  assert.match(box._text, /已装好 1 个插件，已即时生效/)
+})
+
+test('client: the settings page has no notice bar of its own', async () => {
+  const { root } = await mounted({ current: overview() })
+  const tags = root.children.map((child) => child.className)
+  assert.ok(!tags.some((name) => String(name).includes('dau-toast')), 'notices live in the frame-wide layer only')
+})
+
+test('client: a manual update never raises the floating notice', async () => {
+  const data = { current: overview() }
+  const { notice, noticePoll } = await mounted(data)
+  const box = notice.children[0]
+  data.current = {
+    ...overview(),
+    lastRun: { ...overview().lastRun, reason: 'manual', at: '2026-11-15T09:10:00.000Z', applied: [{ name: 'a', from: '1.0.0', to: '1.1.0', restartRequired: true }] },
+  }
+  await noticePoll(); await new Promise((r) => setImmediate(r))
+  assert.equal(box.hidden, true, 'the user did it themselves — no pop-up')
 })
